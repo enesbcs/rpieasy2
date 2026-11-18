@@ -112,7 +112,8 @@ def _parse_node_struct(data: bytes) -> dict[str, Any] | None:
 
     name = name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
     ip_str = ".".join(str(b) for b in ip_bytes) if any(ip_bytes) else ""
-    rssi = bitfield & 0x3F
+    # scaled_rssi occupies bits 2..7 of the bitfield byte.
+    rssi = (bitfield >> 2) & 0x3F
     return {
         "unit": unit, "name": name, "build": str(build),
         "node_type": node_type, "ip": ip_str,
@@ -128,6 +129,11 @@ async def _handle_p2p_binary(data: bytes, addr: tuple[str, int]):
         return
     payload = data[2:]
     now = time.time()
+
+    # Older ESPEasy versions always sent 80-byte packets and only the first
+    # 56 bytes of the NodeStruct were valid.  Emulate ESPEasy's own handling.
+    if len(data) == 80:
+        payload = payload[:56] + b"\x00" * (NODE_STRUCT_SIZE - 56)
 
     if len(payload) >= 66:
         parsed = _parse_node_struct(payload)
@@ -219,7 +225,10 @@ async def _udp_listener():
             logger.info("P2P listening on port %d", _active_port)
 
         def datagram_received(self, data: bytes, addr: tuple[str, int]):
-            if len(data) < 2 or data[0] != 255:
+            # ESPEasy only processes UDP packets of at least 2 bytes.
+            if len(data) < 2:
+                return
+            if data[0] != 255:
                 try:
                     text = data.decode("utf-8", errors="replace").strip()
                     if text:
@@ -276,16 +285,23 @@ def _make_node_struct(unit: int, name: str, ip: str, node_type: int,
     name_encoded = name.encode("utf-8", errors="replace")[:24]
     name_padded = name_encoded + b"\x00" * (25 - len(name_encoded))
     load_raw = 127
+    distance = 255
+    # timeSource_t::No_time_source, so ESPEasy does not try to use this node
+    # as an NTP time source.
+    time_source = 255
+    channel = 0
     rssi_scaled = 32
-    bitfield = rssi_scaled & 0x3F
-    last_updated = int(time.time())
+    bitfield = (rssi_scaled & 0x3F) << 2
+    has_ipv4 = 1 if any(ip_parts) else 0
+    unix_sec = int(time.time())
+    unix_frac = 0
     return struct.pack(
         "<6B4BBH25sBH6BBBBBBIBBII",
         *mac, *ip_parts, unit, build, name_padded, node_type,
         web_port,
         0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0,
-        bitfield, last_updated, 1, 0, 0, 0,
+        load_raw, distance, time_source, channel,
+        bitfield, 0, 1, has_ipv4, unix_sec, unix_frac,
     )
 
 

@@ -297,22 +297,74 @@ def _to_number(value: str) -> float | None:
         return None
 
 
+def _time_to_seconds(value: Any) -> int | None:
+    """Parse a clock time like ``H:MM`` or ``HH:MM:SS`` into seconds.
+
+    Mirrors ESPEasy's ``timeStringToSeconds``: only the leading run of
+    digits and ``:`` characters is considered (max 8 characters), hours must
+    be 0..24, minutes/seconds 0..59, and at least ``hours:minutes`` is
+    required.  Returns ``None`` when the value is not a usable time.
+    """
+    text = str(value).strip()
+    raw = ""
+    for ch in text:
+        if len(raw) >= 8:
+            break
+        if ch.isdigit() or ch == ":":
+            raw += ch
+        else:
+            break
+    if ":" not in raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hours <= 24 and 0 <= minutes <= 59):
+        return None
+    seconds = 0
+    if len(parts) >= 3 and parts[2]:
+        try:
+            seconds = int(parts[2])
+        except ValueError:
+            seconds = 0
+        if not (0 <= seconds <= 59):
+            return None
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _compare_numbers(left: float, operator: str, right: float) -> bool:
+    if operator in ("=", "=="):
+        return left == right
+    if operator in ("!=", "<>"):
+        return left != right
+    if operator == ">=":
+        return left >= right
+    if operator == "<=":
+        return left <= right
+    if operator == ">":
+        return left > right
+    if operator == "<":
+        return left < right
+    return False
+
+
 def _compare_values(left: Any, operator: str, right: Any) -> bool:
+    # ESPEasy treats operands containing ':' as clock times and compares them
+    # as seconds since midnight, e.g. %systime% < 07:00:00.
+    left_time = _time_to_seconds(left)
+    right_time = _time_to_seconds(right)
+    if left_time is not None and right_time is not None:
+        return _compare_numbers(float(left_time), operator, float(right_time))
+
     lf = _to_number(left)
     rf = _to_number(right)
     if lf is not None and rf is not None:
-        if operator in ("=", "=="):
-            return lf == rf
-        if operator in ("!=", "<>"):
-            return lf != rf
-        if operator == ">=":
-            return lf >= rf
-        if operator == "<=":
-            return lf <= rf
-        if operator == ">":
-            return lf > rf
-        if operator == "<":
-            return lf < rf
+        return _compare_numbers(lf, operator, rf)
 
     ls = str(left).strip()
     rs = str(right).strip()
@@ -1569,22 +1621,22 @@ class RulesEngine:
             if len(args) >= 2:
                 dest_unit = int(args[0])
                 event_name = ",".join(args[1:])
-                try:
-                    from rpieasy2.core.p2p_service import get_discovered_nodes, p2p_sendto
-                    nodes = get_discovered_nodes()
-                    node = nodes.get(dest_unit)
-                    if node and node.get("ip"):
-                        ev = Event(type="CONTROLLER_SEND_UDP", data={
-                            "host": node["ip"], "port": 0,
-                            "message": event_name,
-                        })
-                        await self._event_bus.publish(ev)
-                        payload = event_name.encode()
-                        p2p_sendto(payload, node["ip"])
-                    else:
-                        logger.warning(f"sendto: unit {dest_unit} not found in P2P nodes")
-                except Exception as e:
-                    logger.error(f"sendto failed: {e}")
+                if not (0 < dest_unit < 255):
+                    logger.warning(f"sendto: invalid destination unit {dest_unit}")
+                else:
+                    try:
+                        # ESPEasy's sendTo sends the event as a raw command
+                        # string over UDP.  The binary 255,1 + NodeStruct
+                        # packet is only used for node discovery.
+                        from rpieasy2.core.p2p_service import get_discovered_nodes, p2p_sendto
+                        nodes = get_discovered_nodes()
+                        node = nodes.get(dest_unit)
+                        if node and node.get("ip"):
+                            p2p_sendto(event_name.encode(), node["ip"])
+                        else:
+                            logger.warning(f"sendto: unit {dest_unit} not found in P2P nodes")
+                    except Exception as e:
+                        logger.error(f"sendto failed: {e}")
 
         elif name == "publish":
             if len(args) >= 2:

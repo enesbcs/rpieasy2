@@ -17,12 +17,15 @@ class RpEasyConfig:
         self.data: dict[str, Any] = self._default()
 
     def _fallback_paths(self) -> list[Path]:
+        # Only look inside the application directory. A fallback to
+        # ~/rpieasy2/... would silently load the configuration of an
+        # unrelated, older installation when the local config is missing.
+        # The normal install also runs from ~/rpieasy2, so the script dir
+        # entries below already cover it.
         return [
             self.path,
             _SCRIPT_DIR / "config" / "rpieasy2.json",
             _SCRIPT_DIR / "rpieasy2.json",
-            Path.home() / "rpieasy2" / "config" / "rpieasy2.json",
-            Path.home() / "rpieasy2" / "rpieasy2.json",
         ]
 
     def _default(self) -> dict[str, Any]:
@@ -76,7 +79,7 @@ class RpEasyConfig:
             except (OSError, PermissionError) as e:
                 logger.warning("Config save failed to %s: %s", p, e)
                 continue
-        raise PermissionError("Cannot save config to any location, tried: script dir, ~/rpieasy2/")
+        raise PermissionError("Cannot save config to any location, tried: script dir")
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)

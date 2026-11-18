@@ -2105,6 +2105,10 @@ async def tools_page(request: web.Request) -> web.Response:
     cmd = request.query.get("cmd", "")
     cmd_input = request.query.get("command", "")
     cmd_result = ""
+    if request.query.get("restore_ok"):
+        cmd_result = "Restore completed successfully. The service is restarting..."
+    elif request.query.get("restore_error"):
+        cmd_result = f"Restore failed: {request.query.get('restore_error')}"
     if cmd == "i2cscan":
         logger.info("I2C scan started (async)...")
         try:
@@ -2718,10 +2722,17 @@ async def tools_post(request: web.Request) -> web.Response:
     if cmd == "restore":
         await _require_admin(request)
         reader = await request.multipart()
-        field = await reader.next()
-        if field and field.name == "backup" and field.filename and field.filename.endswith(".zip"):
+        field = None
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "backup" and part.filename and part.filename.lower().endswith(".zip"):
+                field = part
+                break
+        if field is not None:
             tmpdir = tempfile.mkdtemp(prefix="rpieasy_restore_")
-            zip_path = os.path.join(tmpdir, field.filename)
+            zip_path = os.path.join(tmpdir, os.path.basename(field.filename))
             total = 0
             with open(zip_path, "wb") as f:
                 while True:
@@ -2737,23 +2748,26 @@ async def tools_post(request: web.Request) -> web.Response:
                     f.write(chunk)
             try:
                 import zipfile as zf_mod
-                base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                # The ZIP is created relative to the project root (parent of the
+                # rpieasy2 package), so extract files to the same location.
+                base_dir = os.path.normpath(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+                cfg = get_config()
+                config_restored = False
                 with zf_mod.ZipFile(zip_path, "r") as zf:
                     for info in zf.infolist():
                         if info.is_dir():
                             continue
-                        fname = info.filename
-                        if fname.startswith("/") or ".." in fname:
+                        fname = info.filename.replace("\\", "/")
+                        if fname.startswith("/") or ".." in fname.split("/"):
                             continue
-                        dest = os.path.normpath(os.path.join(base_dir, fname))
-                        if not dest.startswith(base_dir):
-                            continue
-                        if fname == "rpieasy2.json":
-                            cfg = get_config()
-                            import json as _json
+                        if fname in ("rpieasy2.json", "config/rpieasy2.json"):
                             cfg.data = _json.loads(zf.read(info))
                             cfg.save()
-                        elif fname.endswith(".py") or fname.endswith(".html") or fname.endswith(".css") or fname.endswith(".js"):
+                            config_restored = True
+                        elif fname.endswith((".py", ".html", ".css", ".js")):
+                            dest = os.path.normpath(os.path.join(base_dir, fname))
+                            if not dest.startswith(base_dir + os.sep):
+                                continue
                             os.makedirs(os.path.dirname(dest), exist_ok=True)
                             with zf.open(info) as src:
                                 with open(dest, "wb") as dst:
@@ -2764,6 +2778,28 @@ async def tools_post(request: web.Request) -> web.Response:
                                         dst.write(buf)
                 os.unlink(zip_path)
                 os.rmdir(tmpdir)
+                if not config_restored:
+                    return web.HTTPFound("/tools?restore_error=missing_config")
+                # The plugin cache only holds metadata derived from the local
+                # plugin sources. A restore may replace those sources, so drop
+                # the cache and let it rebuild on the next start.
+                cache_path = _get_plugin_cache_path()
+                if cache_path:
+                    try:
+                        os.unlink(cache_path)
+                    except FileNotFoundError:
+                        pass
+                # Controllers, notifiers, rules and system settings can only be
+                # applied by starting a fresh instance, so restart the service.
+                async def _restart_after_restore():
+                    await asyncio.sleep(1.0)
+                    pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                    main_py = os.path.join(os.path.dirname(pkg_dir), "main.py")
+                    import sys as _sys
+                    _sys.stdout.flush()
+                    _sys.stderr.flush()
+                    os.execv(_sys.executable, [_sys.executable, main_py])
+                asyncio.create_task(_restart_after_restore())
                 return web.HTTPFound("/tools?restore_ok=1")
             except Exception as e:
                 logger.error(f"Restore failed: {e}")

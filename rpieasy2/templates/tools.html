@@ -1,13 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
-<form method='GET' action='/tools'>
 <table class='normal'>
     <TR><TH style='width:300px;'>Tools</TH><TH></TH></TR>
     <TR><TD colspan='2'><H3>Command</H3></TD></TR>
     <TR>
         <TD colspan='2'>
+            <form method='GET' action='/tools' style='display:inline'>
             <input type='text' name='command' value='{{ cmd_input }}' placeholder='Enter command...' style='width:400px;'>
             <input type='submit' class='button link wide' value='Submit' style='width:auto;'>
+            </form>
             <a href='https://espeasy.readthedocs.io/en/latest/Reference/Command.html' target='_blank' title='List of available commands'>?</a>
         </TD>
     </TR>
@@ -78,5 +79,4 @@
         </form>
     </TD><TD>Restore settings from a backup ZIP</TD></TR>
 </table>
-</form>
 {% endblock %}
