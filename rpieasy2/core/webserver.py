@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import importlib
 import logging
 import os
 import pkgutil
+import re
+import secrets
 import time
 from typing import Any
 
@@ -1205,49 +1208,40 @@ def _write_boot_config(form_data: dict[str, str], password: str = "", force_disa
         enabled = key in form_data
         new_line = make_line(enabled)
         found = False
-        for i, line in enumerate(lines):
+        kept: list[str] = []
+        for line in lines:
             if line.strip().startswith(prefix):
-                lines[i] = new_line
-                found = True
-                break
+                if not found:
+                    kept.append(new_line)
+                    found = True
+                # Drop any duplicate occurrence of the same setting.
+                continue
+            kept.append(line)
+        lines = kept
         if not found:
             lines.append(new_line)
     force_off = force_disabled_pins or set()
-    gpio_keys = {k for k in form_data if k.startswith("gpio_")}
-    handled: set[int] = set()
     w1_pins: set[int] = set()
-    for k in gpio_keys:
+    for k in form_data:
+        if not k.startswith("gpio_"):
+            continue
         try:
             gpio_num = int(k.split("_", 1)[1])
         except (ValueError, IndexError):
             continue
-        handled.add(gpio_num)
-        if gpio_num in force_off:
-            val = ""
-        else:
-            val = form_data[k].strip()
+        val = "" if gpio_num in force_off else form_data[k].strip()
         if val == "1WIRE":
             w1_pins.add(gpio_num)
-            gpio_prefix = f"gpio={gpio_num}="
-            for i, line in enumerate(lines):
-                if line.strip().startswith(gpio_prefix):
-                    lines[i] = ""
-                    break
-        else:
-            gpio_prefix = f"gpio={gpio_num}="
-            for i, line in enumerate(lines):
-                if line.strip().startswith(gpio_prefix):
-                    lines[i] = ""
-                    break
-            if val:
-                lines.append(f"gpio={gpio_num}={val}")
+        # Remove every existing line for this pin before re-adding it once.
+        gpio_prefix = f"gpio={gpio_num}="
+        lines = [line for line in lines if not line.strip().startswith(gpio_prefix)]
+        if val and val != "1WIRE":
+            lines.append(f"gpio={gpio_num}={val}")
+    # Interface-reserved pins must not keep any GPIO assignment, even if they
+    # were absent from the submitted form data.
     for pin in force_off:
-        if pin not in handled:
-            gpio_prefix = f"gpio={pin}="
-            for i, line in enumerate(lines):
-                if line.strip().startswith(gpio_prefix):
-                    lines[i] = ""
-                    break
+        gpio_prefix = f"gpio={pin}="
+        lines = [line for line in lines if not line.strip().startswith(gpio_prefix)]
     lines = [l for l in lines if not l.strip().startswith("dtoverlay=w1-gpio")]
     for pin in sorted(w1_pins):
         lines.append(f"dtoverlay=w1-gpio,gpiopin={pin}")
@@ -1281,6 +1275,398 @@ def _write_boot_config(form_data: dict[str, str], password: str = "", force_disa
         return "sudo not found"
     except Exception as e:
         return f"Write error: {e}"
+
+
+_BOOT_INTERFACE_KEYS = ("i2c_arm", "spi", "spi1", "uart", "pwm", "audio")
+_BOOT_GPIO_MODES = {"1WIRE", "op,dl", "op,dh", "ip,pu", "ip,pd", "ip,np"}
+_BOOT_INTERFACE_LABELS = {
+    "i2c_arm": "I2C",
+    "spi": "SPI",
+    "spi1": "SPI1",
+    "uart": "UART",
+    "pwm": "PWM",
+    "audio": "audio",
+}
+# GPIO lines claimed by each hardware interface. These pins must not be
+# configured as plain GPIO inputs/outputs while the interface is enabled.
+#   SPI0 (dtparam=spi=on): CE1=7, CE0=8, MISO=9, MOSI=10, SCLK=11
+#   SPI1 (dtoverlay=spi1-1cs): CE0=18, MISO=19, MOSI=20, SCLK=21
+_BOOT_INTERFACE_PINS: dict[str, set[int]] = {
+    "i2c_arm": {2, 3},
+    "spi": {7, 8, 9, 10, 11},
+    "spi1": {18, 19, 20, 21},
+    "uart": {14, 15},
+    "pwm": {12, 13, 18, 19},
+    "audio": {12, 13},
+}
+_OVERLAY_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def _read_device_tree_model() -> str:
+    for path in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+        try:
+            with open(path) as f:
+                model = f.read().strip("\x00").strip()
+            if model:
+                return model
+        except Exception:
+            continue
+    return ""
+
+
+def _hw_platform_id() -> str:
+    from rpieasy2.core.rpiconst import is_alternative_board
+    if is_raspberry_pi():
+        return "raspberry-pi"
+    if is_alternative_board():
+        return "armbian"
+    return "generic"
+
+
+def _boot_special_pins(interfaces: dict) -> set[int]:
+    pins: set[int] = {0, 1}
+    for key, key_pins in _BOOT_INTERFACE_PINS.items():
+        if interfaces.get(key):
+            pins.update(key_pins)
+    return pins
+
+
+def _collect_hardware_manifest() -> dict:
+    import platform as _platform
+    cfg = get_config()
+    boot_path = _find_boot_config()
+    boot_cfg = _read_boot_config()
+    boot_gpio = _read_boot_gpio_config()
+    env = _read_armbian_env()
+    gpio_names = sorted(
+        f"{g.get('gpiochip')}:{g.get('line')}:{g.get('name', '')}" for g in GPIO_NAMES
+    )
+    names_hash = ""
+    if gpio_names:
+        names_hash = "sha256:" + hashlib.sha256("\n".join(gpio_names).encode("utf-8")).hexdigest()
+    return {
+        "format": 1,
+        "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "application": {"build": str(cfg.data.get("system", {}).get("build", ""))},
+        "source": {
+            "platform": _hw_platform_id(),
+            "device_tree_model": _read_device_tree_model(),
+            "architecture": _platform.machine(),
+            "kernel": _platform.release(),
+            "boot_config_path": boot_path or "",
+            "overlay_prefix": env.get("overlay_prefix", ""),
+            "gpio_named_lines": len(GPIO_NAMES),
+            "gpio_names_hash": names_hash,
+        },
+        "boot_config": {
+            "present": bool(boot_path),
+            "interfaces": {k: bool(boot_cfg.get(k)) for k in _BOOT_INTERFACE_KEYS},
+            "gpio": {str(k): str(v) for k, v in sorted(boot_gpio.items())},
+        },
+        "armbian_env": {
+            "present": bool(os.path.exists(ARMBIAN_ENV_PATH)),
+            "overlay_prefix": env.get("overlay_prefix", ""),
+            "overlays": list(env.get("overlays") or []),
+            "user_overlays": list(env.get("user_overlays") or []),
+        },
+        "gpio_modes": {
+            str(k): str(v) for k, v in (cfg.data.get("system", {}).get("gpio_modes") or {}).items()
+        },
+        "gpio_names": [
+            {
+                "global_pin": g.get("global_pin"),
+                "gpiochip": g.get("gpiochip"),
+                "line": g.get("line"),
+                "name": g.get("name", ""),
+            }
+            for g in GPIO_NAMES
+        ],
+    }
+
+
+def _hardware_compat(source: dict, current: dict) -> dict:
+    if not source:
+        return {
+            "code": "unknown",
+            "label": "Unknown",
+            "message": "No hardware information is available in this backup.",
+        }
+    src_platform = source.get("platform") or "unknown"
+    cur_platform = current.get("platform") or "unknown"
+    if src_platform != cur_platform:
+        return {
+            "code": "incompatible",
+            "label": "Incompatible",
+            "message": (
+                f"The backup was created on a different hardware platform ({src_platform}) "
+                f"than the current system ({cur_platform})."
+            ),
+        }
+    src_model = (source.get("device_tree_model") or "").strip().lower()
+    cur_model = (current.get("device_tree_model") or "").strip().lower()
+    if src_model and cur_model and src_model == cur_model:
+        return {
+            "code": "exact",
+            "label": "Compatible",
+            "message": "The backup was created on the same hardware model.",
+        }
+    return {
+        "code": "partial",
+        "label": "Compatible with warnings",
+        "message": (
+            "The backup was created on the same platform, but the board model differs "
+            "or is unknown. GPIO numbering may differ."
+        ),
+    }
+
+
+def _write_system_file(path: str, content: str, password: str = "") -> str | None:
+    import subprocess
+    try:
+        with open(path, "w") as f:
+            f.write(content)
+        return None
+    except PermissionError:
+        pass
+    except Exception as e:
+        return f"Write error: {e}"
+    args = ["sudo", "-S", "tee", path] if password else ["sudo", "tee", path]
+    try:
+        proc = subprocess.run(
+            args,
+            input=(password + "\n" if password else "") + content,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return None
+        if password:
+            return f"Write failed (wrong password?): {proc.stderr.strip()}"
+        return "NEED_PASSWORD"
+    except FileNotFoundError:
+        return "sudo not found"
+    except Exception as e:
+        return f"Write error: {e}"
+
+
+def _apply_boot_config_snapshot(
+    snapshot: dict, password: str = ""
+) -> tuple[str | None, list[str], int]:
+    warnings: list[str] = []
+    if not _find_boot_config():
+        return "No boot config file found", warnings, 0
+    interfaces = snapshot.get("interfaces")
+    if not isinstance(interfaces, dict):
+        return "Invalid boot configuration data", warnings, 0
+    gpio_snapshot: dict[int, str] = {}
+    for key, val in (snapshot.get("gpio") or {}).items():
+        try:
+            pin = int(key)
+        except (TypeError, ValueError):
+            warnings.append(f"Ignored invalid GPIO number: {key}")
+            continue
+        mode = str(val).strip()
+        if mode not in _BOOT_GPIO_MODES:
+            warnings.append(f"Ignored invalid GPIO mode for pin {pin}: {mode}")
+            continue
+        gpio_snapshot[pin] = mode
+    special_pins = _boot_special_pins(interfaces)
+    pin_owners: dict[int, list[str]] = {}
+    for key, key_pins in _BOOT_INTERFACE_PINS.items():
+        if interfaces.get(key):
+            label = _BOOT_INTERFACE_LABELS.get(key, key)
+            for pin in key_pins:
+                pin_owners.setdefault(pin, []).append(label)
+    applied = 0
+    for pin, mode in sorted(gpio_snapshot.items()):
+        if pin in special_pins:
+            owners = "/".join(pin_owners.get(pin, [])) or "a reserved function"
+            warnings.append(
+                f"GPIO {pin} mode '{mode}' was not applied because the pin is "
+                f"used by {owners}."
+            )
+        else:
+            applied += 1
+    form_data = {k: "1" for k in _BOOT_INTERFACE_KEYS if interfaces.get(k)}
+    current_gpio = _read_boot_gpio_config()
+    all_pins = set(current_gpio) | set(gpio_snapshot) | set(RPI_USABLE_GPIO)
+    for pin in sorted(all_pins):
+        form_data[f"gpio_{pin}"] = gpio_snapshot.get(pin, "")
+    error = _write_boot_config(
+        form_data, password, force_disabled_pins=special_pins
+    )
+    return error, warnings, applied
+
+
+def _apply_armbian_env_snapshot(snapshot: dict, password: str = "") -> tuple[str | None, list[str]]:
+    warnings: list[str] = []
+    env = _read_armbian_env()
+    prefix = env.get("overlay_prefix", "")
+
+    def _clean_names(values: Any) -> list[str]:
+        result: list[str] = []
+        for value in values or []:
+            name = str(value).strip()
+            if not name:
+                continue
+            if not _OVERLAY_NAME_RE.match(name):
+                warnings.append(f"Ignored invalid overlay name: {name}")
+                continue
+            result.append(name)
+        return result
+
+    overlays = _clean_names(snapshot.get("overlays"))
+    user_overlays = _clean_names(snapshot.get("user_overlays"))
+    known = set(_scan_overlays()) | set(_scan_user_overlays())
+    for name in overlays + user_overlays:
+        base = name[len(prefix) + 1:] if prefix and name.startswith(prefix + "-") else name
+        if base not in known and name not in known:
+            warnings.append(f"Overlay '{name}' is not present on this system.")
+    lines = list(env.get("lines") or [])
+    new_overlays = "overlays=" + " ".join(overlays) if overlays else "overlays="
+    new_user_overlays = (
+        "user_overlays=" + " ".join(user_overlays) if user_overlays else "user_overlays="
+    )
+    found_overlays = False
+    found_user = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("overlays="):
+            lines[i] = new_overlays
+            found_overlays = True
+        elif stripped.startswith("user_overlays="):
+            lines[i] = new_user_overlays
+            found_user = True
+    if not found_overlays:
+        lines.append(new_overlays)
+    if not found_user:
+        lines.append(new_user_overlays)
+    content = "\n".join(lines) + "\n"
+    return _write_system_file(ARMBIAN_ENV_PATH, content, password), warnings
+
+
+def _apply_hardware_manifest(hw: dict | None, password: str = "") -> tuple[list[dict], bool]:
+    results: list[dict] = []
+    need_password = False
+    if not hw:
+        results.append({
+            "label": "Hardware settings",
+            "status": "skipped",
+            "detail": "No hardware data in this backup.",
+        })
+        return results, False
+    source = hw.get("source") or {}
+    source_platform = source.get("platform", "")
+    current_platform = _hw_platform_id()
+    current_model = _read_device_tree_model()
+    results.append({
+        "label": "Hardware identification",
+        "status": "ok",
+        "detail": (
+            f"Source: {source_platform or 'unknown'} "
+            f"({source.get('device_tree_model') or 'unknown'}), "
+            f"current: {current_platform} ({current_model or 'unknown'})."
+        ),
+    })
+
+    def _add_result(label: str, error: str | None, warnings: list[str], ok_detail: str) -> None:
+        nonlocal need_password
+        if error == "NEED_PASSWORD":
+            need_password = True
+            results.append({
+                "label": label,
+                "status": "error",
+                "detail": "Sudo password is required to write the system configuration.",
+            })
+        elif error:
+            results.append({"label": label, "status": "error", "detail": error})
+        else:
+            results.append({"label": label, "status": "ok", "detail": ok_detail})
+            for warning in warnings:
+                results.append({"label": f"{label} warning", "status": "warning", "detail": warning})
+
+    if source_platform != current_platform:
+        results.append({
+            "label": "Boot configuration",
+            "status": "skipped",
+            "detail": (
+                f"Backup was created on a different platform ({source_platform or 'unknown'}); "
+                f"not applied on {current_platform}."
+            ),
+        })
+        results.append({
+            "label": "Overlays",
+            "status": "skipped",
+            "detail": "Skipped because the backup is from a different platform.",
+        })
+    else:
+        boot_cfg = hw.get("boot_config") or {}
+        if boot_cfg.get("present") and current_platform in ("raspberry-pi", "generic"):
+            error, warnings, applied = _apply_boot_config_snapshot(boot_cfg, password)
+            enabled = [k for k, v in (boot_cfg.get("interfaces") or {}).items() if v]
+            _add_result(
+                "Boot configuration",
+                error,
+                warnings,
+                (
+                    f"Interfaces enabled: {', '.join(enabled) if enabled else 'none'}; "
+                    f"{applied} GPIO state(s) applied."
+                ),
+            )
+        elif boot_cfg.get("present"):
+            results.append({
+                "label": "Boot configuration",
+                "status": "skipped",
+                "detail": "Boot configuration is not managed on this platform.",
+            })
+        else:
+            results.append({
+                "label": "Boot configuration",
+                "status": "skipped",
+                "detail": "The backup contains no boot configuration.",
+            })
+        armbian_env = hw.get("armbian_env") or {}
+        if current_platform == "armbian" and armbian_env.get("present"):
+            error, warnings = _apply_armbian_env_snapshot(armbian_env, password)
+            _add_result(
+                "Overlays",
+                error,
+                warnings,
+                (
+                    f"{len(armbian_env.get('overlays') or [])} overlay(s) and "
+                    f"{len(armbian_env.get('user_overlays') or [])} user overlay(s) applied."
+                ),
+            )
+        else:
+            results.append({
+                "label": "Overlays",
+                "status": "skipped",
+                "detail": "The backup contains no overlay configuration for this platform.",
+            })
+
+    gpio_modes = hw.get("gpio_modes") or {}
+    if gpio_modes:
+        results.append({
+            "label": "GPIO modes",
+            "status": "ok",
+            "detail": (
+                f"{len(gpio_modes)} pin(s) restored with the RPIEasy configuration; "
+                "they take effect after restart."
+            ),
+        })
+    else:
+        results.append({
+            "label": "GPIO modes",
+            "status": "skipped",
+            "detail": "No GPIO modes in this backup.",
+        })
+    results.append({
+        "label": "GPIO names",
+        "status": "skipped",
+        "detail": "GPIO names are detected from the current hardware and are not restored.",
+    })
+    return results, need_password
 
 
 @_routes.get("/api/ftdi/devices")
@@ -1455,19 +1841,7 @@ async def hardware_page(request: web.Request) -> web.Response:
     for drv in drv_list:
         avail, note = _check_module(drv)
         drivers[drv] = {"available": avail, "note": note}
-    special_pins: set[int] = {0, 1}
-    if boot_config.get("i2c_arm"):
-        special_pins.update({2, 3})
-    if boot_config.get("spi"):
-        special_pins.update({8, 9, 10, 11})
-    if boot_config.get("spi1"):
-        special_pins.update({16, 17, 18, 19})
-    if boot_config.get("uart"):
-        special_pins.update({14, 15})
-    if boot_config.get("pwm"):
-        special_pins.update({12, 13, 18, 19})
-    if boot_config.get("audio"):
-        special_pins.update({12, 13})
+    special_pins = _boot_special_pins(boot_config)
     cfg = get_config()
     ftdi_devices = cfg.data.get("system", {}).get("ftdi_devices", [])
     overlays = _scan_overlays() if is_alt else []
@@ -1532,19 +1906,9 @@ async def hardware_post(request: web.Request) -> web.Response:
                     enabled_overlays.add(key[len("overlay_"):])
             result = _write_armbian_env(enabled_overlays, password)
     else:
-        special_pins_write: set[int] = {0, 1}
-        if "i2c_arm" in data:
-            special_pins_write.update({2, 3})
-        if "spi" in data:
-            special_pins_write.update({8, 9, 10, 11})
-        if "spi1" in data:
-            special_pins_write.update({16, 17, 18, 19})
-        if "uart" in data:
-            special_pins_write.update({14, 15})
-        if "pwm" in data:
-            special_pins_write.update({12, 13, 18, 19})
-        if "audio" in data:
-            special_pins_write.update({12, 13})
+        special_pins_write = _boot_special_pins(
+            {k: k in data for k in _BOOT_INTERFACE_KEYS}
+        )
         result = _write_boot_config(data, password, force_disabled_pins=special_pins_write)
     boot_config = _read_boot_config()
     boot_gpio_config = _read_boot_gpio_config()
@@ -1573,19 +1937,7 @@ async def hardware_post(request: web.Request) -> web.Response:
     for drv in drv_list:
         avail, note = _check_module(drv)
         drivers[drv] = {"available": avail, "note": note}
-    special_pins: set[int] = {0, 1}
-    if boot_config.get("i2c_arm"):
-        special_pins.update({2, 3})
-    if boot_config.get("spi"):
-        special_pins.update({8, 9, 10, 11})
-    if boot_config.get("spi1"):
-        special_pins.update({16, 17, 18, 19})
-    if boot_config.get("uart"):
-        special_pins.update({14, 15})
-    if boot_config.get("pwm"):
-        special_pins.update({12, 13, 18, 19})
-    if boot_config.get("audio"):
-        special_pins.update({12, 13})
+    special_pins = _boot_special_pins(boot_config)
     cfg = get_config()
     ftdi_devices = cfg.data.get("system", {}).get("ftdi_devices", [])
     ctx = _ctx("Hardware", "hardware", boot_config=boot_config,
@@ -2071,10 +2423,14 @@ async def control_cmd(request: web.Request) -> web.Response:
         return web.Response(text="No command specified", status=400)
     engine = request.app.get("rules_engine")
     if not engine or not engine.is_enabled():
+        logger.warning(
+            "Control command rejected (%s): rules engine is disabled or unavailable", cmd
+        )
         return web.Response(text="Rules engine is disabled or not available", status=503)
-    from rpieasy2.core.rules_engine import RuleCommand
+    from rpieasy2.core.rules_engine import CommandError, RuleCommand
     rc = RuleCommand(cmd)
     if not rc.name:
+        logger.warning("Control command rejected: unable to parse %r", cmd)
         return web.Response(text=f"Unable to parse command: {cmd}", status=400)
     try:
         ctx = {
@@ -2082,8 +2438,17 @@ async def control_cmd(request: web.Request) -> web.Response:
             "vars": engine._vars if hasattr(engine, "_vars") else {},
             "str_vars": engine._str_vars if hasattr(engine, "_str_vars") else {},
         }
-        await engine._execute_command(rc, ctx)
-        return web.Response(text=f"OK\n{cmd}\n", content_type="text/plain")
+        result = await engine._execute_command(rc, ctx, raise_errors=True)
+        text = f"OK\n{cmd}\n"
+        if isinstance(result, list):
+            for warning in result:
+                text += f"WARNING: {warning}\n"
+        return web.Response(text=text, content_type="text/plain")
+    except CommandError as e:
+        logger.warning("Control command rejected (%s): %s", cmd, e.message)
+        return web.Response(
+            text=f"Error: {e.message}\n", status=e.status, content_type="text/plain"
+        )
     except Exception as e:
         logger.warning(f"Control cmd failed: {e}")
         return web.Response(text=f"Error: {e}\n", status=500, content_type="text/plain")
@@ -2100,13 +2465,78 @@ async def advanced_page(request: web.Request) -> web.Response:
         _ctx("Advanced", "tools"))
 
 
+_RESTORE_STAGING: dict[str, dict] = {}
+_RESTORE_TTL_SEC = 900
+
+
+def _drop_restore_entry(token: str) -> None:
+    entry = _RESTORE_STAGING.pop(token, None)
+    if entry:
+        shutil.rmtree(entry.get("dir", ""), ignore_errors=True)
+
+
+def _cleanup_restore_staging() -> None:
+    now = time.time()
+    for token, entry in list(_RESTORE_STAGING.items()):
+        if now - float(entry.get("created", 0)) > _RESTORE_TTL_SEC:
+            _drop_restore_entry(token)
+
+
+def _restore_context(entry: dict, error: str = "", need_password: bool = False) -> dict:
+    hw = entry.get("hardware")
+    source = dict(hw.get("source") or {}) if hw else {}
+    current_manifest = _collect_hardware_manifest()
+    current = current_manifest.get("source") or {}
+    compat = _hardware_compat(source, current)
+    summary = {}
+    if hw:
+        boot_cfg = hw.get("boot_config") or {}
+        armbian_env = hw.get("armbian_env") or {}
+        summary = {
+            "boot_present": bool(boot_cfg.get("present")),
+            "interfaces_on": [k for k, v in (boot_cfg.get("interfaces") or {}).items() if v],
+            "gpio_states": len(boot_cfg.get("gpio") or {}),
+            "overlays": list(armbian_env.get("overlays") or []),
+            "user_overlays": list(armbian_env.get("user_overlays") or []),
+            "gpio_modes": len(hw.get("gpio_modes") or {}),
+            "gpio_names": len(hw.get("gpio_names") or []),
+        }
+    cfg = get_config()
+    return {
+        "token": entry.get("token", ""),
+        "backup_filename": entry.get("filename", ""),
+        "backup_created": (hw or {}).get("created", ""),
+        "backup_build": ((hw or {}).get("application") or {}).get("build", ""),
+        "hw": hw,
+        "hw_format": entry.get("hw_format"),
+        "hw_summary": summary,
+        "source": source,
+        "current": current,
+        "compat": compat,
+        "rules_count": entry.get("rules_count", 0),
+        "config_present": entry.get("config_present", False),
+        "admin_password_required": bool(cfg.data.get("system", {}).get("admin_password", "")),
+        "require_ack": compat["code"] in ("partial", "incompatible"),
+        "error": error,
+        "need_password": need_password,
+    }
+
+
 @_routes.get("/tools")
 async def tools_page(request: web.Request) -> web.Response:
     cmd = request.query.get("cmd", "")
     cmd_input = request.query.get("command", "")
     cmd_result = ""
+    _cleanup_restore_staging()
+    if cmd == "restore_confirm":
+        entry = _RESTORE_STAGING.get(request.query.get("token", ""))
+        if entry is None:
+            return web.HTTPFound("/tools?restore_error=invalid_token")
+        return aiohttp_jinja2.render_template(
+            "restore_confirm.html", request,
+            _ctx("Restore Backup", "tools", **_restore_context(entry)))
     if request.query.get("restore_ok"):
-        cmd_result = "Restore completed successfully. The service is restarting..."
+        cmd_result = "Restore completed successfully."
     elif request.query.get("restore_error"):
         cmd_result = f"Restore failed: {request.query.get('restore_error')}"
     if cmd == "i2cscan":
@@ -2162,13 +2592,19 @@ async def tools_page(request: web.Request) -> web.Response:
         import io
         import datetime
         base_dir = Path(__file__).resolve().parent.parent.parent
+        cfg = get_config()
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            cfg = get_config()
             zf.writestr("rpieasy2.json", _json.dumps(cfg.data, indent=2))
             for p in [base_dir / "config" / "rpieasy2.json", base_dir / "rpieasy2.json"]:
                 if p.exists() and p.resolve() != cfg.path.resolve():
                     zf.write(str(p), p.name)
+            rules_dir = cfg.path.parent
+            for i in range(1, 5):
+                rules_path = rules_dir / f"rules{i}.txt"
+                if rules_path.exists():
+                    zf.write(str(rules_path), f"rules{i}.txt")
+            zf.writestr("hardware.json", _json.dumps(_collect_hardware_manifest(), indent=2))
         buf.seek(0)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         return web.Response(body=buf.getvalue(), content_type="application/zip",
@@ -2716,95 +3152,250 @@ async def log_json(request: web.Request) -> web.Response:
     return web.json_response(buf.get_log_json())
 
 
+def _apply_backup_contents(entry: dict) -> list[dict]:
+    results: list[dict] = []
+    zip_path = entry.get("zip_path", "")
+    base_dir = os.path.normpath(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    cfg = get_config()
+    config_restored = False
+    rules_restored = 0
+    file_count = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                fname = info.filename.replace("\\", "/")
+                if fname.startswith("/") or ".." in fname.split("/"):
+                    continue
+                if fname in ("rpieasy2.json", "config/rpieasy2.json"):
+                    cfg.data = _json.loads(zf.read(info))
+                    cfg.save()
+                    config_restored = True
+                elif re.fullmatch(r"(?:config/)?rules[1-4]\.txt", fname):
+                    rules_dir = cfg.path.parent
+                    rules_dir.mkdir(parents=True, exist_ok=True)
+                    (rules_dir / os.path.basename(fname)).write_bytes(zf.read(info))
+                    rules_restored += 1
+                elif fname == "hardware.json":
+                    continue
+                elif fname.endswith((".py", ".html", ".css", ".js")):
+                    dest = os.path.normpath(os.path.join(base_dir, fname))
+                    if not dest.startswith(base_dir + os.sep):
+                        continue
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(info) as src:
+                        with open(dest, "wb") as dst:
+                            while True:
+                                buf = src.read(FILE_CHUNK_SIZE)
+                                if not buf:
+                                    break
+                                dst.write(buf)
+                    file_count += 1
+    except Exception as e:
+        results.append({
+            "label": "RPIEasy configuration",
+            "status": "error",
+            "detail": f"Restore failed: {e}",
+        })
+        return results
+    if config_restored:
+        results.append({
+            "label": "RPIEasy configuration",
+            "status": "ok",
+            "detail": "rpieasy2.json restored.",
+        })
+    else:
+        results.append({
+            "label": "RPIEasy configuration",
+            "status": "error",
+            "detail": "rpieasy2.json was not found in the backup.",
+        })
+    if rules_restored:
+        results.append({
+            "label": "Rules",
+            "status": "ok",
+            "detail": f"{rules_restored} rules file(s) restored.",
+        })
+    else:
+        results.append({
+            "label": "Rules",
+            "status": "skipped",
+            "detail": "No rules files in this backup.",
+        })
+    if file_count:
+        results.append({
+            "label": "Application files",
+            "status": "ok",
+            "detail": f"{file_count} file(s) restored.",
+        })
+    return results
+
+
 @_routes.post("/tools")
 async def tools_post(request: web.Request) -> web.Response:
     cmd = request.query.get("cmd", "")
     if cmd == "restore":
-        await _require_admin(request)
-        reader = await request.multipart()
-        field = None
-        while True:
-            part = await reader.next()
-            if part is None:
-                break
-            if part.name == "backup" and part.filename and part.filename.lower().endswith(".zip"):
-                field = part
-                break
-        if field is not None:
-            tmpdir = tempfile.mkdtemp(prefix="rpieasy_restore_")
-            zip_path = os.path.join(tmpdir, os.path.basename(field.filename))
-            total = 0
-            with open(zip_path, "wb") as f:
-                while True:
-                    chunk = await field.read_chunk(FILE_CHUNK_SIZE)
-                    if not chunk:
+        cfg = get_config()
+        admin_pwd = cfg.data.get("system", {}).get("admin_password", "")
+        header_pwd = request.headers.get("X-Admin-Password", "")
+        tmpdir = tempfile.mkdtemp(prefix="rpieasy_restore_")
+        zip_path = None
+        filename = ""
+        admin_supplied = ""
+        total = 0
+        too_large = False
+        try:
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "admin_password" and not part.filename:
+                    admin_supplied = await part.text()
+                    continue
+                if (part.name == "backup" and part.filename
+                        and part.filename.lower().endswith(".zip") and zip_path is None):
+                    filename = os.path.basename(part.filename)
+                    zip_path = os.path.join(tmpdir, filename)
+                    with open(zip_path, "wb") as f:
+                        while True:
+                            chunk = await part.read_chunk(FILE_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > MAX_UPLOAD_SIZE:
+                                too_large = True
+                                break
+                            f.write(chunk)
+                    if too_large:
                         break
-                    total += len(chunk)
-                    if total > MAX_UPLOAD_SIZE:
-                        f.close()
-                        os.unlink(zip_path)
-                        os.rmdir(tmpdir)
-                        return web.HTTPFound("/tools?restore_error=file_too_large")
-                    f.write(chunk)
-            try:
-                import zipfile as zf_mod
-                # The ZIP is created relative to the project root (parent of the
-                # rpieasy2 package), so extract files to the same location.
-                base_dir = os.path.normpath(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-                cfg = get_config()
-                config_restored = False
-                with zf_mod.ZipFile(zip_path, "r") as zf:
-                    for info in zf.infolist():
-                        if info.is_dir():
-                            continue
-                        fname = info.filename.replace("\\", "/")
-                        if fname.startswith("/") or ".." in fname.split("/"):
-                            continue
-                        if fname in ("rpieasy2.json", "config/rpieasy2.json"):
-                            cfg.data = _json.loads(zf.read(info))
-                            cfg.save()
-                            config_restored = True
-                        elif fname.endswith((".py", ".html", ".css", ".js")):
-                            dest = os.path.normpath(os.path.join(base_dir, fname))
-                            if not dest.startswith(base_dir + os.sep):
-                                continue
-                            os.makedirs(os.path.dirname(dest), exist_ok=True)
-                            with zf.open(info) as src:
-                                with open(dest, "wb") as dst:
-                                    while True:
-                                        buf = src.read(FILE_CHUNK_SIZE)
-                                        if not buf:
-                                            break
-                                        dst.write(buf)
-                os.unlink(zip_path)
-                os.rmdir(tmpdir)
-                if not config_restored:
+        except Exception as e:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            logger.error(f"Restore upload failed: {e}")
+            return web.HTTPFound(f"/tools?restore_error={e}")
+        if admin_pwd and header_pwd != admin_pwd and admin_supplied != admin_pwd:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise web.HTTPUnauthorized(text="Admin password required")
+        if too_large:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return web.HTTPFound("/tools?restore_error=file_too_large")
+        if not zip_path:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return web.HTTPFound("/tools?restore_error=invalid_file")
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = [n.replace("\\", "/") for n in zf.namelist()]
+                config_present = any(
+                    n in ("rpieasy2.json", "config/rpieasy2.json") for n in names
+                )
+                if not config_present:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
                     return web.HTTPFound("/tools?restore_error=missing_config")
-                # The plugin cache only holds metadata derived from the local
-                # plugin sources. A restore may replace those sources, so drop
-                # the cache and let it rebuild on the next start.
-                cache_path = _get_plugin_cache_path()
-                if cache_path:
+                hw = None
+                hw_format = None
+                if "hardware.json" in names:
                     try:
-                        os.unlink(cache_path)
-                    except FileNotFoundError:
-                        pass
-                # Controllers, notifiers, rules and system settings can only be
-                # applied by starting a fresh instance, so restart the service.
-                async def _restart_after_restore():
-                    await asyncio.sleep(1.0)
-                    pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                    main_py = os.path.join(os.path.dirname(pkg_dir), "main.py")
-                    import sys as _sys
-                    _sys.stdout.flush()
-                    _sys.stderr.flush()
-                    os.execv(_sys.executable, [_sys.executable, main_py])
-                asyncio.create_task(_restart_after_restore())
-                return web.HTTPFound("/tools?restore_ok=1")
-            except Exception as e:
-                logger.error(f"Restore failed: {e}")
-                return web.HTTPFound(f"/tools?restore_error={e}")
-        return web.HTTPFound("/tools?restore_error=invalid_file")
+                        parsed = _json.loads(zf.read("hardware.json"))
+                    except Exception:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        hw_format = parsed.get("format")
+                        if hw_format == 1:
+                            hw = parsed
+                rules_count = sum(
+                    1 for n in names if re.fullmatch(r"(?:config/)?rules[1-4]\.txt", n)
+                )
+        except Exception as e:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            logger.error(f"Restore upload validation failed: {e}")
+            return web.HTTPFound(f"/tools?restore_error={e}")
+        _cleanup_restore_staging()
+        for token in list(_RESTORE_STAGING.keys()):
+            _drop_restore_entry(token)
+        token = secrets.token_urlsafe(24)
+        _RESTORE_STAGING[token] = {
+            "token": token,
+            "dir": tmpdir,
+            "zip_path": zip_path,
+            "filename": filename,
+            "created": time.time(),
+            "hardware": hw,
+            "hw_format": hw_format,
+            "rules_count": rules_count,
+            "config_present": config_present,
+        }
+        return web.HTTPFound(f"/tools?cmd=restore_confirm&token={token}")
+
+    if cmd == "restore_apply":
+        await _require_admin(request)
+        data = await request.post()
+        token = str(data.get("token", ""))
+        _cleanup_restore_staging()
+        entry = _RESTORE_STAGING.get(token)
+        if entry is None:
+            return web.HTTPFound("/tools?restore_error=invalid_token")
+        context = _restore_context(entry)
+        if context["require_ack"] and not data.get("ack"):
+            context["error"] = (
+                "Please confirm that you understand the hardware compatibility warning."
+            )
+            return aiohttp_jinja2.render_template(
+                "restore_confirm.html", request,
+                _ctx("Restore Backup", "tools", **context))
+        password = str(data.get("password", ""))
+        try:
+            if entry.get("hw_format") not in (None, 1):
+                hw_results = [{
+                    "label": "Hardware settings",
+                    "status": "skipped",
+                    "detail": (
+                        f"Unsupported hardware data format ({entry.get('hw_format')}); "
+                        "hardware settings were not restored."
+                    ),
+                }]
+                need_password = False
+            else:
+                hw_results, need_password = _apply_hardware_manifest(
+                    entry.get("hardware"), password)
+        except Exception as e:
+            logger.error(f"Hardware restore failed: {e}")
+            hw_results = [{"label": "Hardware settings", "status": "error", "detail": str(e)}]
+            need_password = False
+        if need_password:
+            context = _restore_context(entry, need_password=True)
+            context["error"] = "Sudo password is required to write the boot configuration."
+            return aiohttp_jinja2.render_template(
+                "restore_confirm.html", request,
+                _ctx("Restore Backup", "tools", **context))
+        config_results = _apply_backup_contents(entry)
+        results = config_results + hw_results
+        # The plugin cache only holds metadata derived from the local plugin
+        # sources. A restore may replace those sources, so drop the cache and
+        # let it rebuild on the next start.
+        cache_path = _get_plugin_cache_path()
+        if cache_path:
+            try:
+                os.unlink(cache_path)
+            except FileNotFoundError:
+                pass
+        _drop_restore_entry(token)
+        needs_reboot = any(
+            r.get("label") in ("Boot configuration", "Overlays") and r.get("status") == "ok"
+            for r in results
+        )
+        return aiohttp_jinja2.render_template(
+            "restore_result.html", request,
+            _ctx("Restore Results", "tools", results=results, needs_reboot=needs_reboot))
+
+    if cmd == "restore_cancel":
+        await _require_admin(request)
+        data = await request.post()
+        _drop_restore_entry(str(data.get("token", "")))
+        return web.HTTPFound("/tools")
+
     return web.HTTPFound("/tools")
 
 

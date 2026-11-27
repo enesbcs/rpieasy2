@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+{% set status_colors = {'ok': '#2ecc71', 'skipped': '#888888', 'warning': '#e67e22', 'error': '#e74c3c'} %}
+<table class='normal'>
+    <TR><TH colspan='3'>Restore Results</TH></TR>
+    <TR><TH style='width:260px;'>Item</TH><TH style='width:100px;'>Status</TH><TH>Details</TH></TR>
+    {% for r in results %}
+    <TR>
+        <TD>{{ r.label }}</TD>
+        <TD style='color:{{ status_colors.get(r.status, '#dddddd') }};font-weight:bold;'>{{ r.status }}</TD>
+        <TD>{{ r.detail }}</TD>
+    </TR>
+    {% endfor %}
+</table>
+
+{% if needs_reboot %}
+<div style='margin-top:12px;padding:10px;background:#4a3b12;border:1px solid #b8860b;border-radius:5px;'>
+    <strong>A system reboot is required</strong> for boot configuration and overlay changes to take effect.
+</div>
+{% endif %}
+
+<p class='note' style='margin-top:12px;'>
+    The RPIEasy configuration is already saved. A service restart is required to activate the restored tasks and plugins.
+</p>
+
+<div style='margin-top:12px;'>
+    <button type='button' class='button' onclick='restartService(this)'>Restart RPIEasy</button>
+    <button type='button' class='button' onclick='rebootSystem(this)'>Reboot system</button>
+    <a class='button link' href='/tools'>Back to Tools</a>
+</div>
+
+<script>
+function restartService(btn) {
+    btn.disabled = true;
+    btn.textContent = 'Restarting...';
+    fetch('/api/system/restart', {method: 'POST'}).catch(function() {});
+}
+function rebootSystem(btn) {
+    var pwd = prompt('Enter sudo password (leave empty if NOPASSWD configured):');
+    if (pwd === null) return;
+    btn.disabled = true;
+    btn.textContent = 'Rebooting...';
+    fetch('/api/system/reboot', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({password: pwd})
+    }).catch(function() {});
+}
+</script>
+{% endblock %}

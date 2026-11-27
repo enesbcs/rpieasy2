@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block content %}
+<table class='normal'>
+    <TR><TH colspan='2'>Restore Backup</TH></TR>
+    <TR><TD style='width:260px;'>Backup file:</TD><TD>{{ backup_filename }}</TD></TR>
+    {% if backup_created %}<TR><TD>Created:</TD><TD>{{ backup_created }}</TD></TR>{% endif %}
+    {% if backup_build %}<TR><TD>RPIEasy build:</TD><TD>{{ backup_build }}</TD></TR>{% endif %}
+    <TR><TD>Contents:</TD><TD>
+        RPIEasy configuration{% if rules_count %}, {{ rules_count }} rules file(s){% endif %}{% if hw %}, hardware settings{% endif %}
+    </TD></TR>
+</table>
+
+{% if hw %}
+<table class='normal' style='margin-top:12px;'>
+    <TR><TH colspan='3'>Hardware Information</TH></TR>
+    <TR><TH style='width:260px;'>Field</TH><TH>Backup (source)</TH><TH>Current system</TH></TR>
+    <TR><TD>Platform</TD><TD>{{ source.get('platform') or 'unknown' }}</TD><TD>{{ current.get('platform') or 'unknown' }}</TD></TR>
+    <TR><TD>Device model</TD><TD>{{ source.get('device_tree_model') or 'unknown' }}</TD><TD>{{ current.get('device_tree_model') or 'unknown' }}</TD></TR>
+    <TR><TD>Architecture</TD><TD>{{ source.get('architecture') or '-' }}</TD><TD>{{ current.get('architecture') or '-' }}</TD></TR>
+    <TR><TD>Kernel</TD><TD>{{ source.get('kernel') or '-' }}</TD><TD>{{ current.get('kernel') or '-' }}</TD></TR>
+    <TR><TD>Boot config path</TD><TD>{{ source.get('boot_config_path') or '-' }}</TD><TD>{{ current.get('boot_config_path') or '-' }}</TD></TR>
+    <TR><TD>Interfaces enabled</TD><TD>{{ hw_summary.interfaces_on | join(', ') if hw_summary.interfaces_on else 'none' }}</TD><TD>-</TD></TR>
+    <TR><TD>GPIO boot states</TD><TD>{{ hw_summary.gpio_states }}</TD><TD>-</TD></TR>
+    <TR><TD>Overlays</TD><TD>{{ hw_summary.overlays | join(', ') if hw_summary.overlays else 'none' }}</TD><TD>-</TD></TR>
+    <TR><TD>User overlays</TD><TD>{{ hw_summary.user_overlays | join(', ') if hw_summary.user_overlays else 'none' }}</TD><TD>-</TD></TR>
+    <TR><TD>GPIO modes</TD><TD>{{ hw_summary.gpio_modes }} pin(s)</TD><TD>-</TD></TR>
+    <TR><TD>Named GPIO lines</TD><TD>{{ hw_summary.gpio_names }}</TD><TD>{{ current.get('gpio_named_lines') or 0 }}</TD></TR>
+</table>
+{% elif hw_format is not none %}
+<div style='margin-top:12px;padding:10px;background:#4a3b12;border:1px solid #b8860b;border-radius:5px;'>
+    <strong>Unsupported hardware data format:</strong> {{ hw_format }}.
+    Only the RPIEasy configuration and rules will be restored.
+</div>
+{% else %}
+<p style='margin-top:12px;'>This backup does not contain hardware information. Only the RPIEasy configuration and rules will be restored.</p>
+{% endif %}
+
+{% if compat %}
+{% set compat_bg = '#1e4620' if compat.code == 'exact' else ('#4a3b12' if compat.code == 'partial' else '#4a1a1a') %}
+{% set compat_border = '#2e7d32' if compat.code == 'exact' else ('#b8860b' if compat.code == 'partial' else '#c0392b') %}
+<div style='margin-top:12px;padding:10px;background:{{ compat_bg }};border:1px solid {{ compat_border }};border-radius:5px;'>
+    <strong>Compatibility: {{ compat.label }}</strong><BR>
+    {{ compat.message }}
+    {% if compat.code == 'incompatible' %}
+    <BR><BR><strong>Boot and overlay settings from this backup will be skipped.</strong>
+    {% endif %}
+</div>
+{% endif %}
+
+{% if error %}
+<div style='margin-top:12px;padding:10px;background:#c0392b;color:white;border-radius:5px;'>{{ error }}</div>
+{% endif %}
+
+<form method='POST' action='/tools?cmd=restore_apply' style='margin-top:12px;'>
+<input type='hidden' name='token' value='{{ token }}'>
+<table class='normal'>
+    {% if admin_password_required %}
+    <TR><TD style='width:260px;'>Admin password:</TD><TD><input type='password' name='admin_password' style='width:240px;' required></TD></TR>
+    {% endif %}
+    <TR><TD>Sudo password:</TD><TD>
+        <input type='password' name='password' style='width:240px;' autocomplete='new-password'{{ ' autofocus' if need_password else '' }}>
+        <span class='note'>Only needed if the boot configuration file is not writable.</span>
+    </TD></TR>
+    {% if require_ack %}
+    <TR><TD colspan='2'>
+        <label><input type='checkbox' name='ack' value='1'> I understand the compatibility warning and want to continue at my own risk.</label>
+    </TD></TR>
+    {% endif %}
+</table>
+<BR>
+<button type='submit' class='button'>Proceed</button>
+<button type='submit' class='button link wide' formaction='/tools?cmd=restore_cancel' formnovalidate>Cancel</button>
+</form>
+{% endblock %}

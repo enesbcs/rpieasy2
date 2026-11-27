@@ -28,6 +28,19 @@ class RuleParseError(Exception):
     pass
 
 
+class CommandError(Exception):
+    """A command failure that carries an HTTP status for the /control endpoint.
+
+    Rules and controller callers catch this and log it; the HTTP endpoint maps
+    ``status`` to the response code so failures are never silently swallowed.
+    """
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 def strip_rule_comment(line: str) -> str:
     """Strip a trailing ``//`` comment, ESPEasy style.
 
@@ -732,6 +745,9 @@ class RulesEngine:
         self._task_enabled: dict[int, bool] = {}
         self._runat_tasks: dict[str, asyncio.Task] = {}
         self._last_clock_minute: str | None = None
+        # Per-pin trailing pulse tasks, so a new pulse on the same pin cancels
+        # the previous restore and the final state stays deterministic.
+        self._pulse_tasks: dict[int, asyncio.Task] = {}
 
     def set_plugin_info(self, info: dict[int, Any]) -> None:
         self._plugin_info = info
@@ -970,7 +986,266 @@ class RulesEngine:
                 from rpieasy2.core.webserver import _last_task_values as _ltv
                 _ltv[ti] = {k: str(v) for k, v in self._task_values[ti].items()}
 
-    async def _execute_command(self, cmd: RuleCommand, context: dict[str, Any]) -> None:
+    _GPIO_HINT = (
+        "install lgpio on Raspberry Pi or gpiod, and make sure the process can "
+        "access /dev/gpiochip*"
+    )
+
+    def _gpio_backend(self) -> Any:
+        gpio = getattr(self._hw, "gpio", None) if self._hw is not None else None
+        if gpio is None:
+            raise CommandError(
+                503, "GPIO backend unavailable: no hardware manager is attached."
+            )
+        try:
+            from rpieasy2.core.hw import is_stub_gpio
+            stub = is_stub_gpio(gpio)
+        except Exception:
+            stub = False
+        if stub:
+            raise CommandError(
+                503,
+                "GPIO backend unavailable: lgpio/gpiod is not installed, GPIO "
+                "operations use the stub backend.",
+            )
+        return gpio
+
+    @staticmethod
+    def _parse_int(value: str, label: str, command: str) -> int:
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            raise CommandError(
+                400, f"{command}: invalid {label} '{value}' (expected an integer)."
+            )
+
+    @staticmethod
+    def _parse_duration(value: str, label: str, command: str) -> float:
+        try:
+            result = float(str(value).strip())
+        except (TypeError, ValueError):
+            raise CommandError(
+                400, f"{command}: invalid {label} '{value}' (expected a number)."
+            )
+        if result <= 0:
+            raise CommandError(
+                400, f"{command}: {label} must be greater than 0 (got {value})."
+            )
+        return result
+
+    @staticmethod
+    def _validate_pin(pin: int, command: str) -> None:
+        from rpieasy2.core.rpiconst import RPI_USABLE_GPIO
+        usable = set(RPI_USABLE_GPIO) or set(range(28))
+        if pin not in usable:
+            raise CommandError(
+                400,
+                f"{command}: GPIO {pin} is outside the supported BCM range "
+                f"({min(usable)}..{max(usable)}).",
+            )
+
+    def _pin_conflict_warnings(self, pin: int) -> list[str]:
+        warnings: list[str] = []
+        # Hardware peripherals enabled in the boot configuration.
+        try:
+            from rpieasy2.core.webserver import (
+                _BOOT_INTERFACE_LABELS,
+                _BOOT_INTERFACE_PINS,
+                _boot_special_pins,
+                _read_boot_config,
+                _read_boot_gpio_config,
+            )
+            boot = _read_boot_config()
+            interfaces = {k: bool(boot.get(k)) for k in _BOOT_INTERFACE_PINS}
+            if pin in _boot_special_pins(interfaces):
+                owners = [
+                    label
+                    for key, label in _BOOT_INTERFACE_LABELS.items()
+                    if interfaces.get(key) and pin in _BOOT_INTERFACE_PINS.get(key, set())
+                ]
+                warnings.append(
+                    f"GPIO {pin} is assigned to "
+                    f"{'/'.join(owners) or 'a reserved function'} in the boot configuration."
+                )
+            if pin in (boot.get("w1_gpio") or set()):
+                warnings.append(
+                    f"GPIO {pin} is used by the 1-Wire overlay in the boot configuration."
+                )
+            boot_mode = str(_read_boot_gpio_config().get(pin, "")).strip().lower()
+            if boot_mode.startswith("ip"):
+                warnings.append(
+                    f"GPIO {pin} is configured as input ('{boot_mode}') in the boot "
+                    "configuration; Pulse switches it to output."
+                )
+        except Exception:
+            pass
+        # Tasks/plugins that already use the pin.
+        for ti, tc in self._task_configs.items():
+            raw = tc.get("pin", tc.get("pins", ""))
+            if isinstance(raw, (list, tuple, set)):
+                pins = {str(x).strip() for x in raw}
+            else:
+                pins = {
+                    x.strip()
+                    for x in str(raw).replace(";", ",").split(",")
+                    if x.strip()
+                }
+            if str(pin) in pins:
+                name = tc.get("TDN") or tc.get("name") or f"Task{ti}"
+                warnings.append(f"GPIO {pin} is already used by task {ti} ({name}).")
+        # A configured input mode will be switched to output by Pulse.
+        try:
+            from rpieasy2.core.config import get_config
+            modes = get_config().data.get("system", {}).get("gpio_modes") or {}
+            mode = str(modes.get(str(pin), "")).lower()
+            if mode in ("input", "in", "input_pullup", "input_pulldown"):
+                warnings.append(
+                    f"GPIO {pin} was configured as '{mode}'; Pulse switches it to output."
+                )
+        except Exception:
+            pass
+        return warnings
+
+    @staticmethod
+    def _ensure_output(gpio: Any, pin: int) -> None:
+        try:
+            gpio.set_mode(pin, "output")
+            return
+        except Exception:
+            pass
+        try:
+            gpio.claim_output(pin)
+        except Exception:
+            pass
+
+    def _start_pulse(self, name: str, args: list[str]) -> list[str]:
+        if name in ("gpio_longpulse_ms", "longpulse_ms"):
+            label, time_unit = "LongPulse_mS", "ms"
+        elif name in ("gpio_longpulse", "longpulse"):
+            label, time_unit = "LongPulse", "s"
+        else:
+            label, time_unit = "Pulse", "ms"
+        if len(args) < 3:
+            raise CommandError(
+                400,
+                f"{label} requires GPIO,state,duration_{time_unit} "
+                f"({len(args)} argument(s) received).",
+            )
+        pin = self._parse_int(args[0], "GPIO", label)
+        state = self._parse_int(args[1], "state", label)
+        duration = self._parse_duration(args[2], "duration", label)
+        if state not in (0, 1):
+            raise CommandError(400, f"{label}: state must be 0 or 1 (got {state}).")
+        self._validate_pin(pin, label)
+        low = 0.0
+        repeat = 0
+        if label == "LongPulse" and len(args) > 3:
+            try:
+                low = float(str(args[3]).strip())
+            except (TypeError, ValueError):
+                raise CommandError(400, f"{label}: invalid low duration '{args[3]}'.")
+            if low < 0:
+                raise CommandError(400, f"{label}: low duration must be >= 0.")
+        if label == "LongPulse" and len(args) > 4:
+            repeat = self._parse_int(args[4], "repeat", label)
+            if repeat < 0:
+                raise CommandError(400, f"{label}: repeat must be >= 0.")
+        gpio = self._gpio_backend()
+        warnings = self._pin_conflict_warnings(pin)
+        for warning in warnings:
+            logger.warning("%s warning: %s", label, warning)
+        previous = self._pulse_tasks.get(pin)
+        if previous is not None and not previous.done():
+            previous.cancel()
+            logger.info("GPIO %d: previous pulse task cancelled.", pin)
+        # Do the first write synchronously so the caller learns about failures.
+        try:
+            self._ensure_output(gpio, pin)
+            gpio.write(pin, state)
+        except Exception as e:
+            raise CommandError(
+                500,
+                f"{label} on GPIO {pin} failed: {e}. Check that the pin is not used "
+                f"by another process/peripheral and {self._GPIO_HINT}.",
+            )
+        self._update_task_value_for_pin(pin, state)
+        logger.info(
+            "%s: GPIO %d set to %d for %s%s.",
+            label, pin, state, args[2], time_unit,
+        )
+        task = asyncio.create_task(
+            self._pulse_restore(gpio, label, pin, state, duration, time_unit, low, repeat)
+        )
+        self._pulse_tasks[pin] = task
+        task.add_done_callback(lambda t, p=pin: self._forget_pulse_task(p, t))
+        return warnings
+
+    async def _pulse_restore(
+        self,
+        gpio: Any,
+        label: str,
+        pin: int,
+        state: int,
+        duration: float,
+        time_unit: str,
+        low: float,
+        repeat: int,
+    ) -> None:
+        high_seconds = duration / 1000.0 if time_unit == "ms" else duration
+        low_seconds = low / 1000.0 if time_unit == "ms" else low
+        try:
+            await asyncio.sleep(high_seconds)
+            gpio.write(pin, 1 - state)
+            self._update_task_value_for_pin(pin, 1 - state)
+            logger.info("%s: GPIO %d restored to %d.", label, pin, 1 - state)
+            if low_seconds <= 0 or repeat <= 0:
+                return
+            await asyncio.sleep(low_seconds)
+            for _ in range(repeat - 1):
+                gpio.write(pin, state)
+                self._update_task_value_for_pin(pin, state)
+                await asyncio.sleep(high_seconds)
+                gpio.write(pin, 1 - state)
+                self._update_task_value_for_pin(pin, 1 - state)
+                await asyncio.sleep(low_seconds)
+        except asyncio.CancelledError:
+            logger.info(
+                "%s: pulse task on GPIO %d cancelled; the pin stays in its last state.",
+                label,
+                pin,
+            )
+            raise
+        except Exception as e:
+            logger.error(
+                "%s: failed to restore GPIO %d: %s. The pin may remain in state %d.",
+                label,
+                pin,
+                e,
+                state,
+            )
+
+    def _forget_pulse_task(self, pin: int, task: asyncio.Task) -> None:
+        if self._pulse_tasks.get(pin) is task:
+            self._pulse_tasks.pop(pin, None)
+
+    def _handle_pulse_command(
+        self, name: str, args: list[str], raise_errors: bool
+    ) -> list[str] | None:
+        try:
+            return self._start_pulse(name, args)
+        except CommandError as e:
+            if raise_errors:
+                # The caller (e.g. /control) reports the error and logs it.
+                raise
+            logger.error("Command rejected: %s", e.message)
+            return None
+
+    async def _execute_command(
+        self,
+        cmd: RuleCommand,
+        context: dict[str, Any],
+        raise_errors: bool = False,
+    ) -> list[str] | None:
         name = cmd.name
         args = [self._resolve_template(a, context) for a in cmd.args]
 
@@ -1356,56 +1631,10 @@ class RulesEngine:
                 except Exception as e:
                     logger.error(f"GPIO Toggle failed: {e}")
 
-        elif name in ("gpio_longpulse", "longpulse"):
-            if len(args) >= 3 and self._hw:
-                pin = int(args[0])
-                state = int(args[1])
-                duration_high = float(args[2])
-                duration_low = float(args[3]) if len(args) > 3 else 0
-                repeat = int(args[4]) if len(args) > 4 else 0
-
-                async def _longpulse(p: int, s: int, dh: float, dl: float, r: int) -> None:
-                    try:
-                        if dl == 0 or r == 0:
-                            self._hw.gpio.write(p, s)
-                            self._update_task_value_for_pin(p, s)
-                            await asyncio.sleep(dh)
-                            self._hw.gpio.write(p, 1 - s)
-                            self._update_task_value_for_pin(p, 1 - s)
-                        else:
-                            count = 0
-                            while True:
-                                self._hw.gpio.write(p, s)
-                                self._update_task_value_for_pin(p, s)
-                                await asyncio.sleep(dh)
-                                self._hw.gpio.write(p, 1 - s)
-                                self._update_task_value_for_pin(p, 1 - s)
-                                await asyncio.sleep(dl)
-                                count += 1
-                                if r > 0 and count >= r:
-                                    break
-                    except Exception as e:
-                        logger.error(f"LongPulse failed: {e}")
-
-                asyncio.create_task(_longpulse(pin, state, duration_high, duration_low, repeat))
-
-        elif name in ("gpio_longpulse_ms", "longpulse_ms"):
-            if len(args) >= 3 and self._hw:
-                pin = int(args[0])
-                state = int(args[1])
-                duration_ms = float(args[2])
-
-                async def _longpulse_ms(p: int, s: int, d: float) -> None:
-                    try:
-                        self._hw.gpio.write(p, s)
-                        self._update_task_value_for_pin(p, s)
-                        await asyncio.sleep(d / 1000.0)
-                        self._hw.gpio.write(p, 1 - s)
-                        self._update_task_value_for_pin(p, 1 - s)
-                    except Exception as e:
-                        logger.error(f"LongPulse_ms failed: {e}")
-
-                asyncio.create_task(_longpulse_ms(pin, state, duration_ms))
+        elif name in ("gpio_longpulse", "longpulse", "gpio_longpulse_ms", "longpulse_ms"):
+            result = self._handle_pulse_command(name, args, raise_errors)
+            if result is not None:
+                return result
 
         elif name in ("gpio_pwm", "pwm"):
             if len(args) >= 2 and self._hw:
@@ -1708,22 +1937,9 @@ class RulesEngine:
             os.execv(_sys.executable, [_sys.executable, main_py])
 
         elif name == "pulse":
-            if len(args) >= 3 and self._hw:
-                pin = int(args[0])
-                state = int(args[1])
-                duration = int(args[2])
-
-                async def _pulse():
-                    try:
-                        self._hw.gpio.write(pin, state)
-                        self._update_task_value_for_pin(pin, state)
-                        await asyncio.sleep(duration / 1000.0)
-                        self._hw.gpio.write(pin, 1 - state)
-                        self._update_task_value_for_pin(pin, 1 - state)
-                    except Exception as e:
-                        logger.error(f"Pulse failed: {e}")
-
-                asyncio.create_task(_pulse())
+            result = self._handle_pulse_command(name, args, raise_errors)
+            if result is not None:
+                return result
 
         elif name == "play":
             if args and self._hw:

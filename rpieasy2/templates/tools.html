@@ -74,6 +74,9 @@
         <TD>Save all configuration as a ZIP archive</TD></TR>
     <TR><TD HEIGHT='30'>
         <form method='POST' action='/tools?cmd=restore' enctype='multipart/form-data' style='display:inline'>
+            {% if config.system.get('admin_password') %}
+            <input type='password' name='admin_password' placeholder='Admin password' style='width:130px;'>
+            {% endif %}
             <input type='file' name='backup' accept='.zip'>
             <input type='submit' class='button link wide' value='Restore'>
         </form>

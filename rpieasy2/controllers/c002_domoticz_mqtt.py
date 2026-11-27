@@ -10,18 +10,41 @@ import aiomqtt
 from rpieasy2.core import webserver as webserver_mod
 from rpieasy2.core.config import get_config
 from rpieasy2.core.controller_base import ControllerBase
-from rpieasy2.core.events import Event, get_event_bus
-from rpieasy2.core.rpiconst import DEFAULT_MQTT_PORT
+from rpieasy2.core.events import Event
+from rpieasy2.core.rpiconst import (
+    DEFAULT_MQTT_PORT,
+    SENSOR_TYPE_DIMMER,
+    SENSOR_TYPE_SWITCH,
+)
 from rpieasy2.core.rules_engine import RuleCommand, get_rules_engine
 from rpieasy2.core.system_vars import resolve_controller_template
+from rpieasy2.core.util import get_wifi_rssi
 
 logger = logging.getLogger("rpieasy2.controller.c002")
 
 DOMOTICZ_DEFAULT_IN_TOPIC = "domoticz/in"
+DOMOTICZ_DEFAULT_OUT_TOPIC = "domoticz/out"
+# (dBm//10 limit, Domoticz quality) steps used to map RSSI to 0..11.
+_RSSI_QUALITY_STEPS = ((1, 1), (2, 2), (4, 3), (8, 4), (13, 5), (20, 6),
+                       (30, 7), (42, 8), (55, 9), (75, 10))
 # Macros that make the publish topic per-task/per-value. Domoticz's MQTT
 # server only reads a single input topic, so such templates (typically left
 # over from another protocol, e.g. Home Assistant) can never deliver data.
 _DOMOTICZ_INVALID_TOPIC_MACROS = ("%tskname%", "%valname%", "%devclass%", "%unique_id%")
+
+
+def _domoticz_rssi() -> int:
+    """Domoticz expects a 0..11 reception quality, not the raw dBm value."""
+    rssi = get_wifi_rssi()
+    if rssi is None:
+        return 0
+    value = abs(rssi) // 10
+    if value <= 0:
+        return 0
+    for limit, quality in _RSSI_QUALITY_STEPS:
+        if value <= limit:
+            return quality
+    return 11
 
 
 class C002DomoticzMQTT(ControllerBase):
@@ -40,10 +63,48 @@ class C002DomoticzMQTT(ControllerBase):
         super().__init__()
         self._client: aiomqtt.Client | None = None
         self._ctrl_config: dict[str, Any] = {}
-        self._pending_subscriptions: list[str] = ["domoticz/out"]
+        self._pending_subscriptions: list[str] = []
+        self._out_topics: list[str] = [DOMOTICZ_DEFAULT_OUT_TOPIC]
         self._controller_index: int | None = None
         self._cmd_sub_topic: str | None = None
         self._client_loop_task: asyncio.Task | None = None
+
+    def _out_topic_candidates(self, config: dict[str, Any]) -> list[str]:
+        """Return the topic(s) Domoticz publishes its state to.
+
+        Domoticz normally uses a single ``domoticz/out`` topic, but some
+        setups (or forks) publish per-device topics such as
+        ``domoticz/out/123``. Subscribing to the ``/#`` subtree covers both
+        the plain topic and its per-device children.
+        """
+        raw = str(config.get("controllersubscribe") or "").strip()
+        topic = DOMOTICZ_DEFAULT_OUT_TOPIC
+        if raw:
+            try:
+                topic = resolve_controller_template(raw, controller_config=config) or topic
+            except Exception:
+                topic = raw
+        return [topic.rstrip("/") or DOMOTICZ_DEFAULT_OUT_TOPIC]
+
+    def _out_subscription_topics(self) -> list[str]:
+        """Topics to subscribe to for inbound Domoticz state messages."""
+        topics = []
+        for topic in self._out_topics:
+            if "+" in topic or "#" in topic:
+                subscription = topic
+            else:
+                subscription = f"{topic}/#"
+            if subscription not in topics:
+                topics.append(subscription)
+        return topics
+
+    def _refresh_subscriptions(self, config: dict[str, Any]) -> None:
+        self._out_topics = self._out_topic_candidates(config)
+        for topic in self._out_subscription_topics():
+            if topic not in self._pending_subscriptions:
+                self._pending_subscriptions.append(topic)
+        if self._cmd_sub_topic and self._cmd_sub_topic not in self._pending_subscriptions:
+            self._pending_subscriptions.append(self._cmd_sub_topic)
 
     def subscribe(self) -> None:
         super().subscribe()
@@ -89,8 +150,7 @@ class C002DomoticzMQTT(ControllerBase):
         if config.get("enable_cmd_subscription"):
             topic = resolve_controller_template("%sysname%/cmd", controller_config=config)
             self._cmd_sub_topic = topic
-            if topic not in self._pending_subscriptions:
-                self._pending_subscriptions.append(topic)
+        self._refresh_subscriptions(config)
         if config.get("controllerenabled", config.get("enabled", True)):
             self._client_loop_task = asyncio.create_task(self._run_client_loop())
         else:
@@ -133,12 +193,11 @@ class C002DomoticzMQTT(ControllerBase):
                     topic = resolve_controller_template("%sysname%/cmd", controller_config=config)
                     if topic:
                         self._cmd_sub_topic = topic
-                        if topic not in self._pending_subscriptions:
-                            self._pending_subscriptions.append(topic)
                 except Exception:
                     pass
             else:
                 self._cmd_sub_topic = None
+            self._refresh_subscriptions(config)
             connected = False
             try:
                 host = config.get("controllerip", config.get("host", "127.0.0.1")) or "127.0.0.1"
@@ -215,10 +274,18 @@ class C002DomoticzMQTT(ControllerBase):
             await asyncio.sleep(min(backoff, 30))
             backoff = min(backoff * 2, 30)
 
+    def _is_out_topic(self, topic: str) -> bool:
+        for base in self._out_topics:
+            if topic == base:
+                return True
+            if "+" not in base and "#" not in base and topic.startswith(f"{base}/"):
+                return True
+        return False
+
     async def _listen(self) -> None:
         async for msg in self._client.messages:
             topic = msg.topic.value
-            payload = msg.payload.decode().strip()
+            payload = msg.payload.decode(errors="replace").strip()
             if self._cmd_sub_topic and topic == self._cmd_sub_topic:
                 if payload:
                     engine = get_rules_engine()
@@ -229,69 +296,115 @@ class C002DomoticzMQTT(ControllerBase):
                                 "task_values": {}, "vars": engine._vars, "str_vars": engine._str_vars,
                             })
                 continue
-            if topic == "domoticz/out":
+            if self._is_out_topic(topic):
                 await self._handle_domoticz_command(payload)
 
     async def _handle_domoticz_command(self, payload: str) -> None:
+        """Apply a Domoticz ``domoticz/out`` state message to local tasks.
+
+        Mirrors ESPEasy's C002 receiver: the message is turned into the same
+        ``gpio`` / ``pwm`` commands ESPEasy executes, so Domoticz UI changes
+        actually reach the hardware.
+        """
         try:
             data = json.loads(payload)
         except json.JSONDecodeError:
+            logger.debug("Domoticz MQTT: ignoring non-JSON domoticz/out payload: %s", payload)
             return
-        idx = data.get("idx")
-        if not idx:
-            return
-        nvalue = data.get("nvalue", 0)
-        svalue1 = data.get("svalue1", "")
-        switchtype = data.get("switchtype", "")
         try:
-            idx = int(idx)
-        except (ValueError, TypeError):
+            idx = int(data.get("idx"))
+        except (TypeError, ValueError):
             return
+        if idx <= 0:
+            return
+        try:
+            nvalue = int(float(data.get("nvalue", 0)))
+        except (TypeError, ValueError):
+            nvalue = 0
+        svalue1 = data.get("svalue1", "")
+        # Domoticz publishes the key as "switchType"; accept the lowercase
+        # spelling too for brokers/gateways that normalise it.
+        switchtype = str(data.get("switchType", data.get("switchtype", "")) or "").lower()
+
         cfg = get_config()
         tasks = cfg.data.get("tasks", [])
         ctrl_idx = self._controller_index
+        engine = get_rules_engine()
         for ti, task in enumerate(tasks):
+            if not task.get("TDE", task.get("enabled", True)):
+                continue
+            plugin_id = int(task.get("plugin_id", task.get("plugin", 0)) or 0)
             send_flag = False
             if ctrl_idx is not None:
                 send_flag = task.get(f"TDSD{ctrl_idx}", False)
                 if not send_flag and task.get("TDSD") is not None:
                     send_flag = bool(task.get("TDSD"))
-            if not send_flag:
+            # The Domoticz helper (P029) and heatpump IR (P088) have no
+            # controller checkboxes in ESPEasy, so they are always eligible.
+            if not send_flag and plugin_id not in (29, 88):
                 continue
             task_idx_val = self.get_controller_task_idx(
                 task, ctrl_idx if ctrl_idx is not None else -1)
             if task_idx_val != idx:
                 continue
-            plugin_id = int(task.get("plugin_id", task.get("plugin", 0)) or 0)
             pin = int(task.get("pin", 0)) if task.get("pin") else -1
 
+            action: str | None = None
             if plugin_id == 1:
-                action_value = int(nvalue)
-                bus = get_event_bus()
-                ev = Event(type="PLUGIN_WRITE", task_index=ti,
-                           data={"values": {str(pin): action_value}})
-                await bus.publish(ev)
-                logger.info("Domoticz MQTT: GPIO command for task %d: pin=%d value=%d", ti, pin, action_value)
-            elif plugin_id in (29, 88):
+                action = f"gpio,{pin},{nvalue}"
+            elif plugin_id == 29:
                 if switchtype == "dimmer":
                     pwm_value = 0
-                    if nvalue == 1 or nvalue == 2:
+                    if nvalue in (1, 2):
                         try:
                             pwm_value = int(float(svalue1)) * 10
-                        except (ValueError, TypeError):
+                        except (TypeError, ValueError):
                             pwm_value = 0
-                    bus = get_event_bus()
-                    ev = Event(type="PLUGIN_WRITE", task_index=ti,
-                               data={"values": {str(pin): pwm_value}})
-                    await bus.publish(ev)
-                    logger.info("Domoticz MQTT: dimmer command for task %d: pin=%d value=%d", ti, pin, pwm_value)
+                    action = f"pwm,{pin},{pwm_value}"
                 else:
-                    action_value = int(nvalue)
-                    bus = get_event_bus()
-                    ev = Event(type="PLUGIN_WRITE", task_index=ti,
-                               data={"values": {str(pin): action_value}})
-                    await bus.publish(ev)
-                    logger.info("Domoticz MQTT: switch command for task %d: pin=%d value=%d", ti, pin, action_value)
+                    ivalue = nvalue
+                    if task.get("inverted", task.get("PCONFIG0", False)):
+                        ivalue = 1 - ivalue if ivalue in (0, 1) else ivalue
+                    action = f"gpio,{pin},{ivalue}"
+            elif plugin_id == 88:
+                action = f"heatpumpir,{svalue1}"
+
+            if not action:
+                logger.debug(
+                    "Domoticz MQTT: idx %s matches task %d (%s) but plugin %d has no "
+                    "Domoticz-controllable action, ignoring",
+                    idx, ti, task.get("TDN", f"Task{ti + 1}"), plugin_id,
+                )
+                continue
+            if pin < 0:
+                logger.warning(
+                    "Domoticz MQTT: task %d (%s) has no GPIO configured, cannot apply '%s'",
+                    ti, task.get("TDN", f"Task{ti + 1}"), action,
+                )
+                continue
+            if engine is None:
+                logger.warning(
+                    "Domoticz MQTT: cannot execute '%s' for idx %s, rules engine unavailable",
+                    action, idx,
+                )
+                continue
+            try:
+                await engine._execute_command(
+                    RuleCommand(action),
+                    {
+                        "task_values": {},
+                        "vars": getattr(engine, "_vars", {}),
+                        "str_vars": getattr(engine, "_str_vars", {}),
+                    },
+                )
+                logger.info(
+                    "Domoticz MQTT: idx %s -> task %d (%s), pin %d: %s",
+                    idx, ti, task.get("TDN", f"Task{ti + 1}"), pin, action,
+                )
+            except Exception as e:
+                logger.error(
+                    "Domoticz MQTT: executing '%s' for idx %s failed: %s", action, idx, e
+                )
 
     def _get_publish_topic(self, ctrl_config: dict[str, Any]) -> str:
         """Resolve the Domoticz input topic from controller settings.
@@ -340,28 +453,69 @@ class C002DomoticzMQTT(ControllerBase):
                            config.get("TDN", event.task_index), event.controller_index)
             return False
         retain_flag = int(ctrl_config.get("publishretainflag", 0))
+        rssi = _domoticz_rssi()
 
-        from rpieasy2.core.util import get_wifi_rssi
-        rssi = get_wifi_rssi() or 0
-
-        payload = {"idx": idx, "nvalue": 0}
         named_values = values.get("named_values", values)
-        svalue = ";".join(str(v) for v in named_values.values())
-        payload["svalue"] = svalue
-        payload["Battery"] = 255
-        payload["RSSI"] = rssi
+        sensor_type = self._sensor_type(config)
+        payload: dict[str, Any] = {"idx": idx, "RSSI": rssi}
+
+        if sensor_type in (SENSOR_TYPE_SWITCH, SENSOR_TYPE_DIMMER):
+            # Domoticz switches/doors/dimmers are updated with a command, not
+            # with nvalue/svalue (see ESPEasy's serializeDomoticzJson).
+            first_val = next(iter(named_values.values()), "")
+            try:
+                fval = float(str(first_val).strip())
+            except (TypeError, ValueError):
+                logger.warning("Domoticz MQTT: task %s has non-numeric value %r for a "
+                               "switch/dimmer IDX %s, sending Off",
+                               config.get("TDN", event.task_index), first_val, idx)
+                fval = 0.0
+            payload["command"] = "switchlight"
+            if sensor_type == SENSOR_TYPE_DIMMER and fval != 0.0:
+                # Domoticz's MQTT gateway wants "Set Level" + "level". (ESPEasy
+                # emits its HTTP-style "Set%20Level" key here, which Domoticz
+                # ignores on the MQTT transport.)
+                payload["switchcmd"] = "Set Level"
+                payload["level"] = round(fval, 2)
+            else:
+                payload["switchcmd"] = "Off" if fval == 0.0 else "On"
+        else:
+            payload["nvalue"] = 0
+            payload["svalue"] = ";".join(str(v) for v in named_values.values())
+            payload["Battery"] = 255
 
         topic = resolve_controller_template(topic_template, task_index=event.task_index,
                                              task_config=config, task_values=values,
                                              controller_config=ctrl_config)
         if not topic:
             topic = DOMOTICZ_DEFAULT_IN_TOPIC
+        message = json.dumps(payload)
         try:
-            await self._client.publish(topic, json.dumps(payload), retain=bool(retain_flag))
+            await self._client.publish(topic, message, retain=bool(retain_flag))
+            logger.debug("Domoticz MQTT publish %s: %s", topic, message)
             return True
         except Exception as e:
             logger.error("Domoticz MQTT publish failed: %s", e)
             return False
+
+    @staticmethod
+    def _sensor_type(config: dict[str, Any]) -> int:
+        """Return the task's output sensor type.
+
+        Newer task configs store it as ``TDNUM_out``; older ESPEasy-style
+        configs used ``TDSF``. Switch/dimmer plugins fall back to the switch
+        type when neither field is present so a door contact keeps working.
+        """
+        raw = config.get("TDNUM_out", config.get("TDSF"))
+        if raw not in (None, ""):
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                pass
+        plugin_id = int(config.get("plugin_id", config.get("plugin", 0)) or 0)
+        if plugin_id in (1, 29, 88):
+            return SENSOR_TYPE_SWITCH
+        return 0
 
     async def on_controller_subscribe(self, event: Event) -> bool | None:
         topic = event.data.get("topic", "")

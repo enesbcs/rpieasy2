@@ -351,6 +351,10 @@ def create_native_i2c() -> I2CManager:
     return Smbus2I2CManager()
 
 
+def is_stub_gpio(gpio: GPIOManager) -> bool:
+    return isinstance(gpio, _StubGPIO)
+
+
 def is_stub_i2c(i2c: I2CManager) -> bool:
     return isinstance(i2c, _StubI2C)
 
