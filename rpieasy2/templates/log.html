@@ -6,9 +6,107 @@
 <div id='current_loglevel' style='font-weight: bold;'>Logging: </div>
 <div class='logviewer' id='logcontent'></div>
 Autoscroll: <label class='container'><input type='checkbox' id='autoscroll' name='autoscroll' checked><span id='csautoscroll' class='checkmark'></span></label>
+Save log to file: <label class='container'><input type='checkbox' id='savelog' name='savelog'><span id='cssavelog' class='checkmark'></span></label>
+<span id='savelog_status'></span>
 <BR>
 <script>
 var logLevel = ['Unused', 'Error', 'Info', 'Debug', 'Debug More'];
+var saveChk = document.getElementById('savelog');
+var statusEl = document.getElementById('savelog_status');
+var savedLines = [];
+var lastBatchKeys = [];
+
+function setSaveStatus(text) {
+    statusEl.textContent = text;
+}
+
+function logFileName() {
+    var d = new Date();
+    function p(n) { return String(n).padStart(2, '0'); }
+    return 'rpieasy2_log_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) +
+           '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.txt';
+}
+
+function entryKey(e) {
+    return e.timestamp + '|' + e.text;
+}
+
+// /logjson returns the whole rolling buffer, so most lines are repeats from
+// the previous poll. Keep only the suffix that is new, using position-based
+// overlap (identical lines in the same second are still preserved).
+function collectLog(data) {
+    if (!saveChk.checked) return;
+    var entries = data.Log.Entries || [];
+    var keys = entries.map(entryKey);
+    var overlap = 0;
+    var max = Math.min(lastBatchKeys.length, keys.length);
+    for (var k = 1; k <= max; k++) {
+        var same = true;
+        for (var j = 0; j < k; j++) {
+            if (lastBatchKeys[lastBatchKeys.length - k + j] !== keys[j]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) overlap = k;
+    }
+    for (var i = overlap; i < entries.length; i++) {
+        savedLines.push(entries[i].text);
+    }
+    lastBatchKeys = keys;
+    setSaveStatus('Recording: ' + savedLines.length + ' lines...');
+}
+
+function downloadText(text, filename) {
+    var blob = new Blob([text], {type: 'text/plain;charset=utf-8'});
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+    setSaveStatus('Saved ' + savedLines.length + ' lines.');
+}
+
+function saveText(text, filename) {
+    // Chrome/Edge can ask for the destination directly. Other browsers fall
+    // back to a normal download (the browser then asks where to put it).
+    if (window.showSaveFilePicker) {
+        window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [{description: 'Text files', accept: {'text/plain': ['.txt']}}]
+        }).then(function(handle) {
+            return handle.createWritable().then(function(w) {
+                return w.write(text).then(function() { return w.close(); });
+            });
+        }).then(function() {
+            setSaveStatus('Saved ' + savedLines.length + ' lines.');
+        }).catch(function(err) {
+            if (err && err.name === 'AbortError') {
+                setSaveStatus('Save cancelled.');
+            } else {
+                downloadText(text, filename);
+            }
+        });
+    } else {
+        downloadText(text, filename);
+    }
+}
+
+saveChk.addEventListener('change', function() {
+    if (this.checked) {
+        savedLines = [];
+        lastBatchKeys = [];
+        setSaveStatus('Recording: 0 lines...');
+    } else if (savedLines.length) {
+        saveText(savedLines.join('\n') + '\n', logFileName());
+    } else {
+        setSaveStatus('Nothing recorded.');
+    }
+});
+
 (function loopDeLoop(ttl, count) {
     var el = document.getElementById('logcontent');
     if (count > 0) return;
@@ -16,6 +114,7 @@ var logLevel = ['Unused', 'Error', 'Info', 'Debug', 'Debug More'];
     var scrollType = ttl <= 500 ? 'auto' : 'smooth';
     setTimeout(function() {
         fetch('/logjson').then(function(r) { return r.json(); }).then(function(data) {
+            collectLog(data);
             var html = '';
             var lastId = '';
             for (var i = 0; i < data.Log.nrEntries; i++) {
@@ -33,7 +132,9 @@ var logLevel = ['Unused', 'Error', 'Info', 'Debug', 'Debug More'];
                 var scrollEl = document.getElementById(lastId);
                 if (scrollEl) scrollEl.scrollIntoView({behavior: scrollType});
             }
-            loopDeLoop(data.Log.TTL, 0);
+            var nextTtl = data.Log.TTL;
+            if (saveChk.checked && nextTtl > 500) nextTtl = 500;
+            loopDeLoop(nextTtl, 0);
         }).catch(function(err) {
             el.innerHTML += '<div>>> ' + err.message + ' <<</div>';
             loopDeLoop(5000, 0);

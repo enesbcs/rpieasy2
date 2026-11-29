@@ -523,6 +523,14 @@ function formatRules() {
     z-index: 1; background: #1a1a2e; color: #e8d1a7;
     pointer-events: none; word-wrap: normal;
 }
+/* The global "*" rule in style.css sets font-family/size on every element,
+   including the highlight spans. Make them inherit the pre's monospace font
+   so the overlay stays aligned with the textarea (18px line pitch). */
+.editor-container pre span {
+    font-family: inherit;
+    font-size: inherit;
+    line-height: inherit;
+}
 .editor-container textarea {
     z-index: 2; background: transparent; color: transparent;
     caret-color: #e8d1a7; resize: none;
